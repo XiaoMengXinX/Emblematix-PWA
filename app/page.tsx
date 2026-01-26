@@ -1048,7 +1048,8 @@ export default function Home() {
           onDragOver={handleDragOver}
           onDragLeave={handleDragLeave}
           className={clsx(
-            "flex-1 flex flex-col items-center justify-center min-h-[300px] md:min-h-[500px] lg:h-[calc(100vh-12rem)] bg-white dark:bg-neutral-800 rounded-2xl shadow-lg border-2 p-4 relative overflow-hidden w-full transition-colors",
+            "flex-1 flex flex-col items-center justify-center min-h-[300px] md:min-h-[500px] lg:h-[calc(100vh-12rem)] bg-white dark:bg-neutral-800 rounded-2xl shadow-lg border-2 relative overflow-hidden w-full transition-colors",
+            processedImage ? "p-0" : "p-4",
             isDragging
               ? "border-blue-500 bg-blue-50 dark:bg-blue-900/10"
               : "border-neutral-200 dark:border-neutral-700"
@@ -1076,7 +1077,7 @@ export default function Home() {
             <img
               src={processedImage}
               alt="Preview"
-              className="max-w-full max-h-[60vh] md:max-h-[75vh] lg:max-h-[80vh] object-contain shadow-sm cursor-pointer"
+              className="max-w-full max-h-[60vh] md:max-h-[75vh] lg:max-h-full object-contain shadow-sm cursor-pointer"
               onClick={() => fileInputRef.current?.click()}
             />
           ) : (
