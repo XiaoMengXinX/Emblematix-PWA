@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useRef, useEffect } from "react";
+import { useState, useRef, useEffect, useMemo } from "react";
 import {
   Upload,
   Download,
@@ -15,7 +15,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import ExifReader from "exifreader";
-import { ExifData, AppConfig, EditableMetadata } from "./types";
+import { ExifData, AppConfig, EditableMetadata, HDRData } from "./types";
 import { saveFont, getFonts, deleteFont } from "./db";
 import clsx from "clsx";
 import { Inter, Roboto, Playfair_Display, Space_Mono } from 'next/font/google';
@@ -56,6 +56,12 @@ const defaultConfig: AppConfig = {
   colorSpace: "srgb", // Experimental Color Space support (default: srgb)
 };
 
+const EMPTY_HDR: HDRData = { hasGainMap: false };
+
+function canvasBlob(canvas: HTMLCanvasElement, type: string, quality?: number) {
+  return new Promise<Blob | null>(resolve => canvas.toBlob(resolve, type, quality));
+}
+
 export default function Home() {
   const [image, setImage] = useState<string | null>(null);
   const [exifData, setExifData] = useState<ExifData>({});
@@ -66,7 +72,9 @@ export default function Home() {
   const [localCustomCopyright, setLocalCustomCopyright] = useState(
     config.customCopyright
   );
-  const [isProcessing, setIsProcessing] = useState(false);
+  const [isSelecting, setIsSelecting] = useState(false);
+  const selection = useRef(0);
+  const selectionPending = useRef(false);
 
   const [isDragging, setIsDragging] = useState(false);
   const [customFonts, setCustomFonts] = useState<{ name: string, style: string }[]>([]);
@@ -107,8 +115,11 @@ export default function Home() {
   const [prevManufacturerModel, setPrevManufacturerModel] = useState<{ manufacturer?: string, model?: string }>({});
 
   // HDR state management
-  const [hdrData, setHDRData] = useState<import('@/app/types').HDRData>({ hasGainMap: false });
   const [imgFile, setImgFile] = useState<File | null>(null);
+  const hdrRequest = useMemo(() => config.enableHDR ? { file: imgFile } : null, [config.enableHDR, imgFile]);
+  const [hdrResult, setHDRResult] = useState<{ request: typeof hdrRequest; data: HDRData } | null>(null);
+  const hdrPending = Boolean(hdrRequest?.file && hdrResult?.request !== hdrRequest);
+  const hdrData = hdrResult && hdrResult.request === hdrRequest ? hdrResult.data : EMPTY_HDR;
 
   const handleReset = () => {
     setConfig(defaultConfig);
@@ -151,8 +162,8 @@ export default function Home() {
     }
 
     // Reset to EXIF mode for Copyright and Location
-    setLocalCustomCopyright(exifCopyright);
-    setLocalLocation(exifLocation);
+    setLocalCustomCopyright("");
+    setLocalLocation("");
 
     // Show success toast
     toast.success("Configuration reset to default");
@@ -283,23 +294,45 @@ export default function Home() {
   const fontInputRef = useRef<HTMLInputElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const saveMenuRef = useRef<HTMLDivElement>(null);
-  const [processedImage, setProcessedImage] = useState<string | null>(null);
+  // The preview and canvas must match the current photo, metadata and settings.
+  const renderInput = useMemo(() => ({
+    image, config, customFonts, editableMetadata, exifLocation, exifCopyright, hdrData,
+  }), [image, config, customFonts, editableMetadata, exifLocation, exifCopyright, hdrData]);
+  const [preview, setPreview] = useState<{ input: typeof renderInput; url: string } | null>(null);
+  const [failedRender, setFailedRender] = useState<typeof renderInput | null>(null);
+  const previewIsCurrent = preview?.input === renderInput;
+  const processedImage = !isSelecting && !hdrPending && previewIsCurrent ? preview.url : null;
+  const isProcessing = isSelecting || hdrPending || Boolean(image && !previewIsCurrent && failedRender !== renderInput);
 
   useEffect(() => {
-    if (!image || !canvasRef.current) return;
+    if (!renderInput.image || !canvasRef.current || hdrPending) return;
+    const { image, config, customFonts, editableMetadata, exifLocation, exifCopyright, hdrData } = renderInput;
+    const location = config.useCustomLocation ? config.location : exifLocation;
+    const author = config.useCustomCopyright ? config.customCopyright : exifCopyright;
 
     let isCancelled = false;
+    const fail = () => {
+      if (isCancelled) return;
+      setFailedRender(renderInput);
+      toast.error("Failed to render image preview.");
+    };
+    const publish = (blob: Blob) => {
+      if (isCancelled) return;
+      setPreview({ input: renderInput, url: URL.createObjectURL(blob) });
+    };
 
     const canvas = canvasRef.current;
     const ctx = canvas.getContext("2d", { willReadFrequently: true, colorSpace: config.colorSpace });
-    if (!ctx) return;
+    if (!ctx) {
+      fail();
+      return;
+    }
 
     const img = new Image();
     img.crossOrigin = "anonymous";
-    img.src = image;
+    img.onerror = fail;
     img.onload = () => {
       if (isCancelled) return;
-      setIsProcessing(true);
       canvas.width = img.width;
       canvas.height = img.height;
 
@@ -348,11 +381,6 @@ export default function Home() {
             }
 
             if (config.showCopyright) {
-              // Use custom copyright if in Custom mode, otherwise use EXIF
-              // In Custom mode, even empty string should be used (not fall back to EXIF)
-              const author = config.useCustomCopyright
-                ? config.customCopyright
-                : (config.customCopyright || exifData.copyright || "");
               if (author !== "") {
                 // Android: Image © yyyy Author.
                 copyrightString = `Image © ${year} ${author}.`;
@@ -361,10 +389,6 @@ export default function Home() {
           }
         }
       } else if (config.showCopyright) {
-        // Use custom copyright if in Custom mode, otherwise use EXIF
-        const author = config.useCustomCopyright
-          ? config.customCopyright
-          : (config.customCopyright || exifData.copyright || "");
         if (author !== "") {
           copyrightString = `Image © ${author}.`;
         }
@@ -374,8 +398,8 @@ export default function Home() {
 
       const lines =
         config.watermarkType === "normal"
-          ? [`${deviceText}  ${photoInfoText}`.trim(), `${config.location}  ${copyRightText}`.trim()]
-          : [config.location, `${deviceText}  ${photoInfoText}  ${copyRightText}`.trim()];
+          ? [`${deviceText}  ${photoInfoText}`.trim(), `${location}  ${copyRightText}`.trim()]
+          : [location, `${deviceText}  ${photoInfoText}  ${copyRightText}`.trim()];
 
       // Configure font
       const fontSize = Math.min(canvas.width, canvas.height) * (config.watermarkType === "normal" ? 0.03 : 0.02);
@@ -448,7 +472,10 @@ export default function Home() {
         tempCanvas.width = canvas.width;
         tempCanvas.height = canvas.height;
         const tempCtx = tempCanvas.getContext("2d", { willReadFrequently: true, colorSpace: config.colorSpace });
-        if (!tempCtx) return;
+        if (!tempCtx) {
+          fail();
+          return;
+        }
 
         let selectedFont = fonts[config.font as keyof typeof fonts];
         if (!selectedFont) {
@@ -539,7 +566,8 @@ export default function Home() {
             const { encodeHDRJPEG, insertICCProfile } = await import('@/lib/hdr-utils');
 
             // Get watermarked SDR data
-            const sdrBlob = await new Promise<Blob | null>(resolve => canvas.toBlob(resolve, "image/jpeg", 0.8));
+            if (isCancelled) return;
+            const sdrBlob = await canvasBlob(canvas, "image/jpeg", 0.8);
             if (!sdrBlob) throw new Error("Failed to generate SDR blob");
 
             const sdrBuffer = await sdrBlob.arrayBuffer() as ArrayBuffer;
@@ -559,14 +587,9 @@ export default function Home() {
               true
             );
 
-            if (hdrJpeg && !isCancelled) {
-              const blob = new Blob([hdrJpeg as BlobPart], { type: 'image/jpeg' });
-              const url = URL.createObjectURL(blob);
-              setProcessedImage((prev) => {
-                if (prev) URL.revokeObjectURL(prev);
-                return url;
-              });
-              setIsProcessing(false);
+            if (isCancelled) return;
+            if (hdrJpeg) {
+              publish(new Blob([hdrJpeg as BlobPart], { type: 'image/jpeg' }));
               return;
             }
           } catch (e) {
@@ -576,33 +599,38 @@ export default function Home() {
         }
 
         // Standard SDR Preview
-        canvas.toBlob((blob) => {
-          if (isCancelled) return;
-          if (blob) {
-            const url = URL.createObjectURL(blob);
-            setProcessedImage((prev) => {
-              if (prev) URL.revokeObjectURL(prev);
-              return url;
-            });
-            setIsProcessing(false);
-          } else {
-            setIsProcessing(false);
-          }
-        }, "image/jpeg", 0.5);
+        if (isCancelled) return;
+        const blob = await canvasBlob(canvas, "image/jpeg", 0.5);
+        if (blob) publish(blob);
+        else fail();
       };
 
-      generatePreview();
+      void generatePreview().catch(fail);
     };
+    img.src = image;
 
     return () => {
       isCancelled = true;
     };
-  }, [image, exifData, config, customFonts, editableMetadata, hdrData]);
+  }, [renderInput, hdrPending]);
+
+  useEffect(() => () => {
+    if (preview) URL.revokeObjectURL(preview.url);
+  }, [preview]);
+
+  useEffect(() => () => {
+    if (image) URL.revokeObjectURL(image);
+  }, [image]);
+
+  useEffect(() => () => {
+    selection.current++;
+  }, []);
 
   const processFile = async (file: File) => {
-    setIsProcessing(true);
-    setImgFile(file);
-    let imageUrl = "";
+    const request = ++selection.current;
+    selectionPending.current = true;
+    setIsSelecting(true);
+    setIsSaveMenuOpen(false);
 
     // Check if file is HEIC/HEIF
     const isHeic = file.type === "image/heic" ||
@@ -612,30 +640,27 @@ export default function Home() {
       file.name.toLowerCase().endsWith(".hif");
 
     if (isHeic) {
-      setIsProcessing(true);
       try {
-        // Try native support first. If this succeeds, the browser (e.g. Safari) supports HEIC natively.
+        // Try native support first. If this succeeds the browser can display HEIC.
         const bitmap = await createImageBitmap(file);
         bitmap.close();
-        imageUrl = URL.createObjectURL(file);
       } catch (e) {
-        console.error("Native HEIC support check failed:", e);
-        toast.error("This browser does not support HEIC/HIF images natively.");
-        setIsProcessing(false);
+        if (request === selection.current) {
+          console.error("Native HEIC support check failed:", e);
+          toast.error("This browser does not support HEIC/HIF images natively.");
+          selectionPending.current = false;
+          setIsSelecting(false);
+        }
         return;
       }
-    } else {
-      imageUrl = URL.createObjectURL(file);
+      if (request !== selection.current) return;
     }
 
-    setImage((prev) => {
-      if (prev) URL.revokeObjectURL(prev);
-      return imageUrl;
-    });
-    setIsProcessing(false);
-
+    let newExifData: ExifData = {};
+    let locationFromExif = "";
     try {
       const tags = await ExifReader.load(file);
+      if (request !== selection.current) return;
 
       // Process Focal Length
       let focalLength = tags["FocalLengthIn35mmFilm"]?.description;
@@ -674,7 +699,7 @@ export default function Home() {
         }
       }
 
-      const newExifData: ExifData = {
+      newExifData = {
         manufacturer: tags["Make"]?.description,
         model: tags["Model"]?.description,
         fNumber: tags["FNumber"]?.description,
@@ -691,45 +716,6 @@ export default function Home() {
         toast.error("No EXIF data found in this image. Watermark info will be empty.");
       }
 
-      setExifData(newExifData);
-
-      // Populate editable metadata from EXIF data
-      // Smart persistence: keep custom manufacturer/model if EXIF matches previous image
-      const shouldKeepManufacturer =
-        prevManufacturerModel.manufacturer === newExifData.manufacturer &&
-        editableMetadata.manufacturer !== "";
-      const shouldKeepModel =
-        prevManufacturerModel.model === newExifData.model &&
-        editableMetadata.model !== "";
-
-      setEditableMetadata({
-        manufacturer: shouldKeepManufacturer ? editableMetadata.manufacturer : (newExifData.manufacturer || ""),
-        model: shouldKeepModel ? editableMetadata.model : (newExifData.model || ""),
-        fNumber: newExifData.fNumber || "",
-        shutterSpeed: shutterSpeed || "",
-        focalLength: focalLength || "",
-        iso: newExifData.iso || "",
-        dateTime: newExifData.dateTime || "",
-      });
-
-      // Update previous manufacturer/model for next comparison
-      setPrevManufacturerModel({
-        manufacturer: newExifData.manufacturer,
-        model: newExifData.model,
-      });
-
-      // Handle EXIF copyright
-      const copyrightFromExif = newExifData.copyright || "";
-      setExifCopyright(copyrightFromExif);
-
-      // If not using custom copyright, populate with EXIF copyright
-      if (!config.useCustomCopyright) {
-        setConfig(prev => ({ ...prev, customCopyright: copyrightFromExif }));
-        setLocalCustomCopyright(copyrightFromExif);
-      }
-
-      // Handle EXIF GPS location
-      let locationFromExif = "";
       const gpsLat = tags["GPSLatitude"]?.description;
       const gpsLon = tags["GPSLongitude"]?.description;
 
@@ -746,19 +732,35 @@ export default function Home() {
           console.error("Failed to parse GPS coordinates:", e);
         }
       }
-
-      setExifLocation(locationFromExif);
-
-      // If not using custom location, always update with EXIF GPS location (even if empty)
-      // This ensures new images without GPS don't inherit previous image's GPS data
-      if (!config.useCustomLocation) {
-        setConfig(prev => ({ ...prev, location: locationFromExif }));
-        setLocalLocation(locationFromExif);
-      }
     } catch (error) {
+      if (request !== selection.current) return;
+      newExifData = {};
+      locationFromExif = "";
       console.error("Error reading EXIF data:", error);
       toast.error("Failed to read EXIF data from image.");
     }
+
+    // Commit a photo with only its own metadata, even when EXIF cannot be read.
+    // Manual location/copyright live in config and are never changed by a photo read.
+    setImage(URL.createObjectURL(file));
+    setImgFile(file);
+    setExifData(newExifData);
+    setExifLocation(locationFromExif);
+    setExifCopyright(newExifData.copyright || "");
+    setEditableMetadata(previous => ({
+      manufacturer: newExifData.manufacturer && prevManufacturerModel.manufacturer === newExifData.manufacturer
+        ? previous.manufacturer || newExifData.manufacturer : newExifData.manufacturer || "",
+      model: newExifData.model && prevManufacturerModel.model === newExifData.model
+        ? previous.model || newExifData.model : newExifData.model || "",
+      fNumber: newExifData.fNumber || "",
+      shutterSpeed: newExifData.shutterSpeed || "",
+      focalLength: newExifData.focalLength || "",
+      iso: newExifData.iso || "",
+      dateTime: newExifData.dateTime || "",
+    }));
+    setPrevManufacturerModel({ manufacturer: newExifData.manufacturer, model: newExifData.model });
+    selectionPending.current = false;
+    setIsSelecting(false);
   };
 
   const handleImageUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -777,33 +779,28 @@ export default function Home() {
     }
   };
 
-  // Effect to re-process HDR data when HDR toggle changes
   useEffect(() => {
-    const reprocessHDR = async () => {
-      // Only proceed if we have a file loaded
-      if (!imgFile) return;
+    if (!hdrRequest?.file) return;
+    const request = hdrRequest;
+    const file = hdrRequest.file;
+    let cancelled = false;
 
-      if (config.enableHDR) {
-        try {
-          const { extractHDRData } = await import('@/lib/hdr-utils');
-          const hdrResult = await extractHDRData(imgFile, true);
-          setHDRData(hdrResult);
-
-          if (hdrResult.hasGainMap) {
-            toast.success('HDR image detected');
-          }
-        } catch (error) {
-          console.error('HDR detection failed:', error);
-          setHDRData({ hasGainMap: false });
-        }
-      } else {
-        // Reset HDR data if HDR is disabled
-        setHDRData({ hasGainMap: false });
+    void (async () => {
+      try {
+        const { extractHDRData } = await import('@/lib/hdr-utils');
+        const data = await extractHDRData(file, true);
+        if (cancelled) return;
+        setHDRResult({ request, data });
+        if (data.hasGainMap) toast.success('HDR image detected');
+      } catch (error) {
+        if (cancelled) return;
+        console.error('HDR detection failed:', error);
+        setHDRResult({ request, data: EMPTY_HDR });
       }
-    };
+    })();
 
-    reprocessHDR();
-  }, [config.enableHDR, imgFile]);
+    return () => { cancelled = true; };
+  }, [hdrRequest]);
 
   const handleDragOver = (e: React.DragEvent<HTMLDivElement>) => {
     e.preventDefault();
@@ -862,7 +859,8 @@ export default function Home() {
   };
 
   const handleCopyImage = async () => {
-    if (!canvasRef.current) return;
+    const canvas = canvasRef.current;
+    if (!processedImage || selectionPending.current || !canvas) return;
 
     try {
       // Check if Clipboard API is available
@@ -874,18 +872,11 @@ export default function Home() {
       // iOS Safari requires a Promise that resolves to a Blob for ClipboardItem
       // to maintain the user interaction context. 
       // We pass the Promise directly to the constructor.
-      const blobPromise = new Promise<Blob | null>((resolve) => {
-        canvasRef.current?.toBlob((blob) => resolve(blob), 'image/png');
+      const blobPromise = canvasBlob(canvas, 'image/png').then(blob => {
+        if (!blob) throw new Error('Failed to encode clipboard image');
+        return blob;
       });
-
-      // Use 'as any' for the blob promise because TypeScript definitions for ClipboardItem 
-      // might not yet explicitly include Promise<Blob> in all environments, 
-      // although standard browsers support it.
-      await navigator.clipboard.write([
-        new ClipboardItem({
-          'image/png': blobPromise as any
-        })
-      ]);
+      await navigator.clipboard.write([new ClipboardItem({ 'image/png': blobPromise })]);
 
       toast.success('Image copied to clipboard');
     } catch (error) {
@@ -895,83 +886,44 @@ export default function Home() {
   };
 
   const handleDownload = async () => {
-    if (!canvasRef.current) return;
-
+    const canvas = canvasRef.current;
+    if (!processedImage || selectionPending.current || !canvas) return;
     const format = config.exportFormat;
+    const download = (blob: Blob, filename: string) => {
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.download = filename;
+      link.href = url;
+      link.click();
+      URL.revokeObjectURL(url);
+    };
 
-    // Check if we should export as HDR JPEG
+    // Capture pixels immediately. During the HDR import/encode the shared canvas
+    // may be redrawn for another photo; both HDR and fallback use this snapshot.
+    const blob = await canvasBlob(canvas, `image/${format}`, format === "jpeg" ? 0.99 : undefined);
+    if (!blob) {
+      toast.error("Failed to encode image.");
+      return;
+    }
     if (config.enableHDR && hdrData.hasGainMap && format === 'jpeg' && hdrData.metadata && hdrData.gainMapData && hdrData.sdrImageData) {
       try {
-        const { encodeHDRJPEG } = await import('@/lib/hdr-utils');
-
-        // Encode as HDR JPEG using original SDR image + gain map
-        // NOTE: This exports WITHOUT watermark to preserve HDR information
-        // Get the processed image data from canvas (Watermarked SDR)
-        const watermarkedSdrBlob = await new Promise<Blob | null>((resolve) => {
-          canvasRef.current?.toBlob((blob) => resolve(blob), 'image/jpeg', 0.99);
-        });
-
-        if (!watermarkedSdrBlob) throw new Error('Failed to generate watermarked image');
-
-        const watermarkedSdrBuffer = await watermarkedSdrBlob.arrayBuffer();
-        let watermarkedSdrData: Uint8Array = new Uint8Array(watermarkedSdrBuffer);
-
-        // Inject original ICC profile if available AND we are in P3 mode
-        // If sRGB, we do NOT inject to avoid applying P3 profile to sRGB data (fixing color issues)
-        if (hdrData.iccProfile && config.colorSpace === 'display-p3') {
-          const { insertICCProfile } = await import('@/lib/hdr-utils');
-          watermarkedSdrData = insertICCProfile(watermarkedSdrData, hdrData.iccProfile);
-        } else {
-        }
-
-        // Encode as HDR JPEG using the watermarked SDR
-        const hdrJpeg = await encodeHDRJPEG(
-          watermarkedSdrData,
-          hdrData.gainMapData,
-          hdrData.metadata,
-          config.colorSpace === 'display-p3' ? hdrData.iccProfile : undefined, // Only pass ICC to encode HDR if P3
-          config.enableHDR
-        );
-
+        const { encodeHDRJPEG, insertICCProfile } = await import('@/lib/hdr-utils');
+        const sdrData = new Uint8Array(await blob.arrayBuffer());
+        const profile = config.colorSpace === 'display-p3' ? hdrData.iccProfile : undefined;
+        const hdrJpeg = await encodeHDRJPEG(profile ? insertICCProfile(sdrData, profile) : sdrData,
+          hdrData.gainMapData, hdrData.metadata, profile, true);
         if (hdrJpeg) {
-          // Download HDR JPEG
-          const blob = new Blob([hdrJpeg.buffer as ArrayBuffer], { type: 'image/jpeg' });
-          const url = URL.createObjectURL(blob);
-          const link = document.createElement('a');
-          link.download = `Emblematix_HDR_${Date.now()}.jpeg`;
-          link.href = url;
-          link.click();
-          URL.revokeObjectURL(url);
+          download(new Blob([hdrJpeg as BlobPart], { type: 'image/jpeg' }), `Emblematix_HDR_${Date.now()}.jpeg`);
           toast.success('HDR image exported');
           return;
         }
       } catch (error) {
         console.error('HDR export failed:', error);
         toast.error('HDR export failed, falling back to standard export');
-        // Fall through to standard export
       }
     }
-
-    // Standard export (non-HDR or fallback)
-    const mimeType = `image/${format}`;
-    const quality = format === "jpeg" ? 0.99 : undefined;
-
-    // Generate high quality image for download
-    canvasRef.current.toBlob(
-      (blob) => {
-        if (blob) {
-          const url = URL.createObjectURL(blob);
-          const link = document.createElement("a");
-          link.download = `Emblematix_${Date.now()}.${format}`;
-          link.href = url;
-          link.click();
-          URL.revokeObjectURL(url);
-          toast.success('Image exported');
-        }
-      },
-      mimeType,
-      quality
-    );
+    download(blob, `Emblematix_${Date.now()}.${format}`);
+    toast.success('Image exported');
   };
 
   if (!mounted) {
@@ -1068,7 +1020,7 @@ export default function Home() {
           )}
           <canvas key={config.colorSpace} ref={canvasRef} className="hidden" />
           {/* HDR Badge */}
-          {config.enableHDR && hdrData.hasGainMap && (
+          {processedImage && config.enableHDR && hdrData.hasGainMap && (
             <div className="absolute top-4 right-4 px-3 py-1.5 bg-gradient-to-r from-yellow-500 to-orange-500 text-white rounded-full text-xs font-bold shadow-lg z-10">
               HDR
             </div>
@@ -1083,7 +1035,7 @@ export default function Home() {
           ) : (
             <div className="text-center p-8">
               <ImageIcon className="w-12 h-12 md:w-16 md:h-16 mx-auto mb-4 text-neutral-400" />
-              <p className="text-base md:text-lg font-medium text-neutral-500">No image selected</p>
+              <p className="text-base md:text-lg font-medium text-neutral-500">{isProcessing ? "Preparing image…" : "No image preview"}</p>
               <p className="text-sm text-neutral-400 mt-2">or drag and drop here</p>
               <button
                 onClick={() => fileInputRef.current?.click()}
@@ -1478,8 +1430,8 @@ export default function Home() {
                     <div className="flex gap-1">
                       <button
                         onClick={() => {
-                          setConfig({ ...config, useCustomLocation: false, location: exifLocation });
-                          setLocalLocation(exifLocation);
+                          setConfig(prev => ({ ...prev, useCustomLocation: false, location: "" }));
+                          setLocalLocation("");
                         }}
                         className={clsx(
                           "px-2 py-1 rounded text-xs font-medium transition-colors",
@@ -1492,8 +1444,10 @@ export default function Home() {
                       </button>
                       <button
                         onClick={() => {
-                          setConfig({ ...config, useCustomLocation: true, location: "" });
-                          setLocalLocation("");
+                          if (!config.useCustomLocation) {
+                            setConfig(prev => ({ ...prev, useCustomLocation: true, location: "" }));
+                            setLocalLocation("");
+                          }
                         }}
                         className={clsx(
                           "px-2 py-1 rounded text-xs font-medium transition-colors",
@@ -1509,7 +1463,7 @@ export default function Home() {
                   <div className="relative w-full">
                     <input
                       type="text"
-                      value={localLocation}
+                      value={config.useCustomLocation ? localLocation : exifLocation}
                       onChange={(e) => setLocalLocation(e.target.value)}
                       onKeyDown={(e) => {
                         if (e.key === "Enter") {
@@ -1544,8 +1498,8 @@ export default function Home() {
                     <div className="flex gap-1">
                       <button
                         onClick={() => {
-                          setConfig({ ...config, useCustomCopyright: false, customCopyright: exifCopyright });
-                          setLocalCustomCopyright(exifCopyright);
+                          setConfig(prev => ({ ...prev, useCustomCopyright: false, customCopyright: "" }));
+                          setLocalCustomCopyright("");
                         }}
                         className={clsx(
                           "px-2 py-1 rounded text-xs font-medium transition-colors",
@@ -1557,7 +1511,12 @@ export default function Home() {
                         EXIF
                       </button>
                       <button
-                        onClick={() => setConfig({ ...config, useCustomCopyright: true })}
+                        onClick={() => {
+                          if (!config.useCustomCopyright) {
+                            setConfig(prev => ({ ...prev, useCustomCopyright: true, customCopyright: exifCopyright }));
+                            setLocalCustomCopyright(exifCopyright);
+                          }
+                        }}
                         className={clsx(
                           "px-2 py-1 rounded text-xs font-medium transition-colors",
                           config.useCustomCopyright
@@ -1572,7 +1531,7 @@ export default function Home() {
                   <div className="relative w-full">
                     <input
                       type="text"
-                      value={localCustomCopyright}
+                      value={config.useCustomCopyright ? localCustomCopyright : exifCopyright}
                       onChange={(e) => setLocalCustomCopyright(e.target.value)}
                       onKeyDown={(e) => {
                         if (e.key === "Enter") {
