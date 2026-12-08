@@ -169,26 +169,26 @@ export default function Home() {
     toast.success("Configuration reset to default");
   };
 
-  // Helper function to convert GPS coordinates to DMS format
-  const convertToDMS = (lat: number, lon: number): string => {
-    const formatCoordinate = (value: number, isLatitude: boolean): string => {
-      const absolute = Math.abs(value);
-      const degrees = Math.floor(absolute);
-      const minutesDecimal = (absolute - degrees) * 60;
-      const minutes = Math.floor(minutesDecimal);
-      const seconds = Math.round((minutesDecimal - minutes) * 60);
+  const formatCoordinate = (
+    raw: unknown, reference: unknown, axis: "latitude" | "longitude"
+  ): string => {
+    const direction: unknown = Array.isArray(reference) ? reference[0] : reference;
+    const isLatitude = axis === "latitude";
+    if (isLatitude ? direction !== "N" && direction !== "S" : direction !== "E" && direction !== "W") {
+      return "";
+    }
 
-      let direction: string;
-      if (isLatitude) {
-        direction = value >= 0 ? 'N' : 'S';
-      } else {
-        direction = value >= 0 ? 'E' : 'W';
-      }
+    const value = typeof raw === "number" || (typeof raw === "string" && raw.trim() !== "")
+      ? Number(raw)
+      : NaN;
+    if (!Number.isFinite(value) || value < 0 || value > (isLatitude ? 90 : 180)) return "";
 
-      return `${degrees}°${minutes}'${seconds}"${direction}`;
-    };
-
-    return `${formatCoordinate(lat, true)} ${formatCoordinate(lon, false)}`;
+    // Round before splitting to carry 60 seconds into the next minute.
+    const totalSeconds = Math.round(value * 3600);
+    const degrees = Math.floor(totalSeconds / 3600);
+    const minutes = Math.floor((totalSeconds % 3600) / 60);
+    const seconds = totalSeconds % 60;
+    return `${degrees}°${minutes}'${seconds}"${direction}`;
   };
 
   useEffect(() => {
@@ -716,22 +716,13 @@ export default function Home() {
         toast.error("No EXIF data found in this image. Watermark info will be empty.");
       }
 
-      const gpsLat = tags["GPSLatitude"]?.description;
-      const gpsLon = tags["GPSLongitude"]?.description;
-
-      if (gpsLat && gpsLon) {
-        try {
-          // Parse GPS coordinates (they might be in different formats)
-          const latValue = parseFloat(gpsLat);
-          const lonValue = parseFloat(gpsLon);
-
-          if (!isNaN(latValue) && !isNaN(lonValue)) {
-            locationFromExif = convertToDMS(latValue, lonValue);
-          }
-        } catch (e) {
-          console.error("Failed to parse GPS coordinates:", e);
-        }
-      }
+      const latitude = formatCoordinate(
+        tags["GPSLatitude"]?.description, tags["GPSLatitudeRef"]?.value, "latitude"
+      );
+      const longitude = formatCoordinate(
+        tags["GPSLongitude"]?.description, tags["GPSLongitudeRef"]?.value, "longitude"
+      );
+      if (latitude && longitude) locationFromExif = `${latitude} ${longitude}`;
     } catch (error) {
       if (request !== selection.current) return;
       newExifData = {};
